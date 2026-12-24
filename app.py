@@ -1,4 +1,5 @@
 import os
+import re
 import time
 from datetime import timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -38,16 +39,18 @@ def parse_feed(xml, category):
     for item in BeautifulSoup(xml, "xml").find_all("item"):
         date = text(item, "pubDate")
         media = item.find("content", url=True)
-        stories.append({"headline": None, "articles": [{
+        title, link = text(item, "title"), text(item, "link")
+        number = re.search(r"article(\d+)\.ece", link)
+        stories.append({"headline": title, "articles": [{
             "category": category,
-            "title": text(item, "title"),
+            "title": title,
             "publisher": "The Hindu",
             "author": text(item, "author") or text(item, "creator"),
             "published_ist": parsedate_to_datetime(date).astimezone(IST).isoformat() if date else "",
-            "url": text(item, "link"),
-            "image_url": media["url"] if media else None,
+            "url": link,
+            "image_url": media["url"] if media else "",
             "source_icon": BASE + "favicon.ico",
-            "story_id": None,
+            "story_id": number.group(1) if number else link,
         }]})
     if not stories:
         raise ValueError("No articles in feed")
