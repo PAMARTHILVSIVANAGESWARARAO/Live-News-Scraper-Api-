@@ -1,112 +1,105 @@
-import csv
-import json
+import os
+import re
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta, timezone
+from email.utils import parsedate_to_datetime
 
 import requests
 from bs4 import BeautifulSoup
+from flask import Flask, jsonify, request
+from flask_cors import CORS
 
-from urls import URLS
-
+BASE = "https://www.thehindu.com/"
+FEEDS = {
+    "India": "news/national",
+    "World": "news/international",
+    "Business": "business",
+    "Technology": "sci-tech/technology",
+    "Entertainment": "entertainment",
+    "Sports": "sport",
+    "Science": "sci-tech/science",
+    "Health": "sci-tech/health",
+}
 IST = timezone(timedelta(hours=5, minutes=30))
-HEADERS = {"User-Agent": "Mozilla/5.0"}
-FIELDS = ["category", "title", "publisher", "author", "published_ist",
-          "url", "image_url", "source_icon", "story_id"]
+CACHE_SECONDS = 300
+
+app = Flask(__name__)
+origins = os.getenv("ALLOWED_ORIGINS", "*").split(",")
+CORS(app, resources={r"/api/*": {"origins": origins}})
+cache = {}  # category -> (time fetched, stories)
 
 
-def get(data, *path):
-    """Safely read nested lists: returns None if any step is missing."""
-    for i in path:
-        if not isinstance(data, list) or i >= len(data):
-            return None
-        data = data[i]
-    return data
+def text(item, tag):
+    node = item.find(tag)
+    return node.get_text(strip=True) if node else ""
 
 
-def load_news_data(html):
-    """Google News ships the articles as JSON inside a <script> tag."""
-    for script in BeautifulSoup(html, "lxml").find_all("script"):
-        text = script.string or ""
-        if text.startswith("AF_initDataCallback") and '"gtsres"' in text:
-            start = text.index("data:") + len("data:")
-            end = text.rindex(", sideChannel")
-            return json.loads(text[start:end])
-    raise ValueError("News data not found (consent/captcha page or new layout)")
-
-
-def find_articles(node):
-    """Walk the nested lists and yield every list shaped like an article."""
-    if not isinstance(node, list):
-        return
-    title, link = get(node, 2), get(node, 6)
-    if (isinstance(title, str) and isinstance(link, str)
-            and link.startswith("http") and isinstance(get(node, 1), list)):
-        yield node
-    for child in node:
-        yield from find_articles(child)
-
-
-def to_rows(nodes, category):
-    rows = {}
-    for a in nodes:
-        ts = get(a, 4, 0)
-        authors = [get(x, 0) for x in (get(a, 51) or [])]
-        rows[get(a, 6)] = {
+def parse_feed(xml, category):
+    stories = []
+    for item in BeautifulSoup(xml, "xml").find_all("item"):
+        date = text(item, "pubDate")
+        media = item.find("content", url=True)
+        title, link = text(item, "title"), text(item, "link")
+        number = re.search(r"article(\d+)\.ece", link)
+        stories.append({"headline": title, "articles": [{
             "category": category,
-            "title": get(a, 2),
-            "publisher": get(a, 10, 2),
-            "author": ", ".join(x for x in authors if x),
-            "published_ist": datetime.fromtimestamp(ts, IST).isoformat() if ts else "",
-            "url": get(a, 6),
-            "image_url": get(a, 8, 0, 13),
-            "source_icon": get(a, 10, 3, 0),
-            "story_id": get(a, 42, 0, 4),
-        }
-    return list(rows.values())
-
-
-def parse(html, category):
-    """Flat list of every article on the page."""
-    return to_rows(find_articles(load_news_data(html)), category)
-
-
-def parse_stories(html, category):
-    """Articles grouped the way Google News shows them."""
-    data = load_news_data(html)
-    stories, seen = [], set()
-
-    def add(headline, nodes):
-        articles = [a for a in to_rows(nodes, category) if a["url"] not in seen]
-        seen.update(a["url"] for a in articles)
-        if articles:
-            stories.append({"headline": headline, "articles": articles})
-
-    for item in get(data, 1, 0, 0, 0) or []:
-        add(get(item, 3, 8), find_articles(item))
-    for node in find_articles(data):  # anything outside the story blocks
-        add(None, [node])
+            "title": title,
+            "publisher": "The Hindu",
+            "author": text(item, "author") or text(item, "creator"),
+            "published_ist": parsedate_to_datetime(date).astimezone(IST).isoformat() if date else "",
+            "url": link,
+            "image_url": media["url"] if media else "",
+            "source_icon": BASE + "favicon.ico",
+            "story_id": number.group(1) if number else link,
+        }]})
+    if not stories:
+        raise ValueError("No articles in feed")
     return stories
 
 
-def main():
-    all_rows = []
-    for category, link in URLS.items():
-        try:
-            response = requests.get(link, headers=HEADERS, timeout=20)
-            response.raise_for_status()
-            rows = parse(response.text, category)
-            print(f"{category}: {len(rows)} articles")
-            all_rows.extend(rows)
-        except (requests.RequestException, ValueError) as error:
-            print(f"{category}: failed - {error}")
-        time.sleep(2)  # be polite between requests
+def get_news(category):
+    saved = cache.get(category)
+    if saved and time.time() - saved[0] < CACHE_SECONDS:
+        return saved[1]
+    try:
+        response = requests.get(f"{BASE}{FEEDS[category]}/feeder/default.rss",
+                                headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+        response.raise_for_status()
+        stories = parse_feed(response.content, category)
+    except (requests.RequestException, ValueError):
+        if saved:
+            return saved[1]
+        raise
+    cache[category] = (time.time(), stories)
+    return stories
 
-    with open("news.csv", "w", newline="", encoding="utf-8-sig") as f:
-        writer = csv.DictWriter(f, fieldnames=FIELDS)
-        writer.writeheader()
-        writer.writerows(all_rows)
-    print(f"Saved {len(all_rows)} rows to news.csv")
+
+@app.get("/")
+def health():
+    return jsonify(status="ok")
+
+
+@app.get("/api/categories")
+def categories():
+    return jsonify(list(FEEDS))
+
+
+@app.get("/api/news/<category>")
+def news(category):
+    name = next((c for c in FEEDS if c.lower() == category.lower()), None)
+    if name is None:
+        return jsonify(error="Unknown category", available=list(FEEDS)), 404
+    try:
+        stories = get_news(name)
+    except (requests.RequestException, ValueError) as error:
+        app.logger.warning("%s failed: %s", name, error)
+        return jsonify(error="Could not fetch news, try again later"), 502
+
+    query = request.args.get("q", "").lower()
+    if query:
+        stories = [s for s in stories if query in s["articles"][0]["title"].lower()]
+    return jsonify(category=name, total=len(stories), stories=stories)
 
 
 if __name__ == "__main__":
-    main()
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5000)))
