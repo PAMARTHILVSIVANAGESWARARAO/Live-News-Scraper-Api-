@@ -1,15 +1,17 @@
+import os
 import time
 
 import requests
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, jsonify, request
 from flask_cors import CORS
 
 from scraper import HEADERS, parse_stories
 from urls import URLS
 
 app = Flask(__name__)
-# Any website may call /api/*. In production, list your frontend's URL instead of "*".
-CORS(app, resources={r"/api/*": {"origins": "*"}})
+# Set ALLOWED_ORIGINS to your UI's address(es), comma-separated. Default: any site.
+origins = os.getenv("ALLOWED_ORIGINS", "*").split(",")
+CORS(app, resources={r"/api/*": {"origins": origins}})
 
 CACHE_SECONDS = 300
 cache = {}  # category -> (time fetched, stories)
@@ -21,7 +23,11 @@ def get_news(category):
     if saved and time.time() - saved[0] < CACHE_SECONDS:
         return saved[1]
     try:
-        response = requests.get(URLS[category], headers=HEADERS, timeout=20)
+        # The SOCS cookie answers Google's EU consent screen with "reject all"
+        response = requests.get(URLS[category], headers=HEADERS,
+                                cookies={"SOCS": "CAI"}, timeout=20)
+        app.logger.warning("Google replied %s from %s",
+                           response.status_code, response.url[:100])
         response.raise_for_status()
         stories = parse_stories(response.text, category)
     except (requests.RequestException, ValueError):
@@ -30,15 +36,6 @@ def get_news(category):
         raise
     cache[category] = (time.time(), stories)
     return stories
-
-
-@app.get("/")
-def home():
-    return jsonify({"message" : "api Working Successfully"})
-
-@app.get("/health")
-def health():
-    return jsonify({"message" : "api is Healthy"})
 
 
 @app.get("/api/categories")
@@ -70,6 +67,4 @@ def news(category):
 
 
 if __name__ == "__main__":
-    import os
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(port=int(os.getenv("PORT", 5000)))
