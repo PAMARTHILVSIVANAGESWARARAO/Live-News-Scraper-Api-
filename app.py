@@ -1,6 +1,8 @@
 import os
+import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta, timezone
 from email.utils import parsedate_to_datetime
 
@@ -34,21 +36,84 @@ def text(item, tag):
     return node.get_text(strip=True) if node else ""
 
 
+def author_name(value):
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        return author_name(value.get("name", ""))
+    if isinstance(value, list):
+        return ", ".join(name for name in (author_name(item) for item in value) if name)
+    return ""
+
+
+def extract_author(html):
+    page = BeautifulSoup(html, "html.parser")
+    for script in page.find_all("script", type="application/ld+json"):
+        try:
+            data = json.loads(script.string or script.get_text())
+        except json.JSONDecodeError:
+            continue
+        pending = data if isinstance(data, list) else [data]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, dict):
+                author = author_name(item.get("author"))
+                if author:
+                    return author
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
+
+    meta = page.find("meta", attrs={"property": "article:author"}) or page.find(
+        "meta", attrs={"name": "author"}
+    )
+    return meta.get("content", "").strip() if meta else ""
+
+
+def get_author(url):
+    try:
+        response = requests.get(
+            url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8
+        )
+        response.raise_for_status()
+    except requests.RequestException as error:
+        app.logger.warning("Could not fetch author for %s: %s", url, error)
+        return ""
+    return extract_author(response.content)
+
+
 def parse_feed(xml, category):
     stories = []
+    entries = []
     for item in BeautifulSoup(xml, "xml").find_all("item"):
-        date = text(item, "pubDate")
-        media = item.find("content", url=True)
-        title, link = text(item, "title"), text(item, "link")
+        link = text(item, "link")
+        entries.append({
+            "title": text(item, "title"),
+            "link": link,
+            "date": text(item, "pubDate"),
+            "media": item.find("content", url=True),
+            "author": text(item, "author") or text(item, "creator"),
+        })
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        pending = {
+            executor.submit(get_author, entry["link"]): entry
+            for entry in entries if not entry["author"] and entry["link"]
+        }
+        for future, entry in pending.items():
+            entry["author"] = future.result()
+
+    for entry in entries:
+        title, link = entry["title"], entry["link"]
         number = re.search(r"article(\d+)\.ece", link)
         stories.append({"headline": title, "articles": [{
             "category": category,
             "title": title,
             "publisher": "The Hindu",
-            "author": text(item, "author") or text(item, "creator"),
-            "published_ist": parsedate_to_datetime(date).astimezone(IST).isoformat() if date else "",
+            "author": entry["author"],
+            "published_ist": parsedate_to_datetime(entry["date"]).astimezone(IST).isoformat() if entry["date"] else "",
             "url": link,
-            "image_url": media["url"] if media else "",
+            "image_url": entry["media"]["url"] if entry["media"] else "",
             "source_icon": BASE + "favicon.ico",
             "story_id": number.group(1) if number else link,
         }]})

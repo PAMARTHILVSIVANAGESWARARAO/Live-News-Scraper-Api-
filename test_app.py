@@ -1,6 +1,7 @@
 import unittest
+from unittest.mock import patch
 
-from app import parse_feed
+from app import extract_author, parse_feed
 
 
 class ParseFeedTests(unittest.TestCase):
@@ -12,13 +13,22 @@ class ParseFeedTests(unittest.TestCase):
             <pubDate>Thu, 24 Dec 2026 08:27:54 +0000</pubDate>
         </item></channel></rss>"""
 
-        story = parse_feed(xml, "India")[0]
+        with patch("app.get_author", return_value="Lavpreet Kaur"):
+            story = parse_feed(xml, "India")[0]
         article = story["articles"][0]
 
         self.assertEqual(story["headline"], "Sample headline")
         self.assertEqual(article["title"], "Sample headline")
+        self.assertEqual(article["author"], "Lavpreet Kaur")
         self.assertEqual(article["story_id"], "12345678")
         self.assertEqual(article["image_url"], "")
+
+    def test_extracts_author_from_json_ld(self):
+        html = """<script type="application/ld+json">
+        {"@type":"NewsArticle","author":[{"@type":"Person","name":"Lavpreet Kaur"}]}
+        </script>"""
+
+        self.assertEqual(extract_author(html), "Lavpreet Kaur")
 
 
 if __name__ == "__main__":
