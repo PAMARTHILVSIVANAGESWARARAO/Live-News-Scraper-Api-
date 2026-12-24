@@ -13,6 +13,8 @@ urls.py           Category name -> Google News topic URL (your file)
 requirements.txt  Dependencies
 ```
 
+<img src="./thumbnail.png" alt="Thumbnail"/>
+
 ## Run locally
 
 Requires Python 3.
